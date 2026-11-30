@@ -84,11 +84,15 @@ class BlockManager:
         self.hash_to_block_ids: Dict[BlockHash, Set[int]] = {}
         self.free_block_ids: deque[int] = deque(range(num_blocks))
         self.used_block_ids: Set[int] = set()
+        # Unreferenced blocks still held for prefix reuse, least recently
+        # released first. The value is unused; dict preserves insertion order.
+        self.evictable_block_ids: Dict[int, None] = {}
 
     def __repr__(self) -> str:
         return (
             f"BlockManager(blocks={self.num_blocks}, block_size={self.block_size}, "
-            f"free={len(self.free_block_ids)}, used={len(self.used_block_ids)})"
+            f"free={len(self.free_block_ids)}, used={len(self.used_block_ids)}, "
+            f"evictable={len(self.evictable_block_ids)})"
         )
 
     def _allocate_block(self) -> Block:
@@ -99,6 +103,7 @@ class BlockManager:
             allocation_before_reset(self._nsa_owner_clock, block)
         self.free_block_ids.popleft()
         block.reset()
+        self.evictable_block_ids.pop(block_id, None)
         self.used_block_ids.add(block_id)
         return block
 
@@ -123,6 +128,7 @@ class BlockManager:
         self._remove_block_hash(block)
         block.free()
         self.used_block_ids.remove(block_id)
+        self.evictable_block_ids.pop(block_id, None)
         self.free_block_ids.append(block_id)
 
     def can_allocate(self, num_required_blocks: int) -> bool:
@@ -132,12 +138,7 @@ class BlockManager:
         return len(self.free_block_ids)
 
     def get_total_usable_blocks(self) -> int:
-        freeable_used_blocks = sum(
-            1
-            for block_id in self.used_block_ids
-            if self.blocks[block_id].ref_count == 0
-        )
-        return len(self.free_block_ids) + freeable_used_blocks
+        return len(self.free_block_ids) + len(self.evictable_block_ids)
 
     def get_computed_blocks(
         self,
@@ -158,6 +159,7 @@ class BlockManager:
             block = self.blocks[block_id]
             assert block.hash == block_hash and block_id in self.used_block_ids
             block.ref_count += 1
+            self.evictable_block_ids.pop(block_id, None)
             cached_block_table.append(block_id)
         return cached_block_table, len(cached_block_table) * self.block_size
 
@@ -436,15 +438,14 @@ class BlockManager:
             block = self.blocks[block_id]
             assert block.ref_count > 0, "block ref_count must be greater than 0"
             block.ref_count -= 1
+            if block.ref_count == 0:
+                # Re-insert so the most recently released block is evicted last.
+                self.evictable_block_ids.pop(block_id, None)
+                self.evictable_block_ids[block_id] = None
 
     def try_free_blocks(self, num_required: int) -> bool:
-        """Evict unreferenced blocks until the requested capacity is available."""
-        to_free = [
-            block_id
-            for block_id in self.used_block_ids
-            if self.blocks[block_id].ref_count == 0
-        ]
-        for block_id in to_free:
+        """Evict unreferenced blocks, least recently released first."""
+        for block_id in list(self.evictable_block_ids):
             self._deallocate_block(block_id)
             if self.can_allocate(num_required):
                 return True
