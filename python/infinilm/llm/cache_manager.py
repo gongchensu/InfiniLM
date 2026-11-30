@@ -166,14 +166,24 @@ class BlockManager:
         num_new_tokens: int,
         num_computed_tokens: int = 0,
         cached_block_table: List[int] | None = None,
+        *,
+        allow_partial_tail: bool = False,
     ) -> tuple[List[int], List[int]] | None:
-        """Allocate physical blocks without publishing prefix hashes."""
+        """Allocate physical blocks without publishing prefix hashes.
+
+        With allow_partial_tail the table belongs to a resumed chunked prefill,
+        so num_computed_tokens may sit inside its last block instead of at a
+        block boundary; the new chunk keeps writing into that block.
+        """
         if num_new_tokens < 0 or num_computed_tokens < 0:
             raise ValueError("token counts must be non-negative")
         cached_block_table = cached_block_table or []
         block_table = list(cached_block_table)
         cached_tokens = len(block_table) * self.block_size
-        if num_computed_tokens < cached_tokens:
+        min_computed_tokens = cached_tokens
+        if allow_partial_tail and cached_tokens:
+            min_computed_tokens = cached_tokens - self.block_size + 1
+        if num_computed_tokens < min_computed_tokens:
             raise ValueError(
                 "num_computed_tokens cannot precede the cached block boundary"
             )

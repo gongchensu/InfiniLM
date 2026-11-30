@@ -271,8 +271,8 @@ class Scheduler:
                     f"chunked_prefill_size must be >= block_size "
                     f"({block_size}), got {chunked_prefill_size}"
                 )
-            # Intermediate chunks must end at a page boundary so the next
-            # step can extend the cached block table.
+            # Keep the per-step cap page aligned. Mixed-batch resumes may
+            # still end inside a page; the next step extends the tail block.
             chunked_prefill_size = min(
                 chunked_prefill_size // block_size * block_size,
                 max_num_batched_tokens // block_size * block_size,
@@ -733,6 +733,7 @@ class Scheduler:
                     num_scheduled,
                     num_computed_tokens=computed_start,
                     cached_block_table=req.block_table,
+                    allow_partial_tail=True,
                 )
                 if allocation is None:
                     logger.warning(
@@ -873,11 +874,10 @@ class Scheduler:
             return remaining
         size = min(remaining, self.chunked_prefill_size)
         budget = self.max_num_batched_tokens - used
-        if self.enable_mixed_batching and size > budget:
-            # Only full pages can be resumed. A final slice can be shorter.
-            aligned = budget // self.block_size * self.block_size
-            if aligned > 0:
-                return aligned
+        if self.enable_mixed_batching and size > budget and budget > 0:
+            # The next step extends the partially filled tail block, so a
+            # resumed chunk may end inside a page instead of at its boundary.
+            return budget
         return size
 
     def _schedule_running(self, scheduled_requests, seen_request_objects, limit):

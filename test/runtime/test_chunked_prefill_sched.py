@@ -107,7 +107,10 @@ class ChunkedPrefillSchedTest(unittest.TestCase):
         short.append_generated_token_id(314)
         s.complete_requests([short])
         s.add_request(long)
-        for expected in (48, 63):
+        # One decode token leaves 63 of the 64-token budget for the first
+        # chunk; the resumed chunk ends inside a page and the remainder
+        # (48) is scheduled next without rounding the budget to a page.
+        for expected in (63, 48):
             batch = s.schedule()
             self.assertEqual(batch.scheduled_requests, [short, long])
             self.assertEqual(batch.num_decode_requests, 1)
@@ -143,6 +146,59 @@ class ChunkedPrefillSchedTest(unittest.TestCase):
             req.status = RequestStatus.FINISHED
         s.complete_requests(batch.scheduled_requests)
         self.assertEqual(blocks_held(s), 0)
+
+    def test_mixed_resume_extends_partial_page(self):
+        s = make_scheduler(
+            chunked_prefill_size=64,
+            enable_mixed_batching=True,
+            max_num_batched_tokens=64,
+            enable_prefix_caching=True,
+        )
+        short = make_request("short", 8, prefix_caching=True)
+        long = make_request("long", 150, prefix_caching=True)
+        s.add_request(short)
+        s.schedule()
+        short.append_generated_token_id(314)
+        s.complete_requests([short])
+        s.add_request(long)
+        seen_blocks = None
+        published = 0
+        while True:
+            batch = s.schedule()
+            self.assertEqual(batch.scheduled_requests, [short, long])
+            r = long
+            start = r.num_local_cached_tokens
+            scheduled = r.num_scheduled_tokens
+            self.assertIsNotNone(scheduled)
+            if r.chunked_prefill_pending:
+                self.assertEqual(scheduled, 63)
+            else:
+                self.assertEqual(scheduled, 150 - start)
+            # Slots stay dense across the page boundary inside the tail block.
+            expected_slots = [
+                r.block_table[(start + i) // 16] * 16 + (start + i) % 16
+                for i in range(scheduled)
+            ]
+            self.assertEqual(r.slot_mapping, expected_slots)
+            self.assertEqual(len(r.block_table), (start + scheduled + 15) // 16)
+            if seen_blocks is not None:
+                self.assertEqual(r.block_table[: len(seen_blocks)], seen_blocks)
+            seen_blocks = list(r.block_table)
+            r.num_computed_tokens = start + scheduled
+            s.commit_computed_tokens(r, r.num_computed_tokens)
+            # Only whole pages are published while the tail is partial.
+            published = r.num_computed_tokens // 16
+            self.assertEqual(r.num_cache_indexed_blocks, published)
+            short.append_generated_token_id(314)
+            if not r.chunked_prefill_pending:
+                r.append_generated_token_id(42)
+            s.complete_requests(batch.scheduled_requests)
+            if not r.chunked_prefill_pending:
+                break
+        self.assertEqual(published, 150 // 16)
+        for req in (short, long):
+            req.status = RequestStatus.FINISHED
+        s.complete_requests([short, long])
 
     def test_mixed_whole_prompt_fits_or_retries_without_splitting(self):
         s = make_scheduler(enable_mixed_batching=True, max_num_batched_tokens=64)
